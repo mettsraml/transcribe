@@ -6,7 +6,8 @@ import argparse
 import platform
 import shutil
 import sys
-from dataclasses import asdict
+from collections.abc import Callable
+from dataclasses import asdict, fields
 from pathlib import Path
 
 from rich.console import Console
@@ -27,6 +28,7 @@ from transcribe.cleanup import arm_shutdown_watchdog, cleanup_temp_files, instal
 from transcribe.config import (
     VALID_COMPUTE_TYPES,
     VALID_DEVICES,
+    TranscribeConfig,
     config_path,
     load_config,
     models_dir,
@@ -35,6 +37,7 @@ from transcribe.config import (
     set_config_value,
 )
 from transcribe.cuda import (
+    GpuInfo,
     ensure_cuda_library_path,
     free_ollama_vram,
     probe_gpu,
@@ -44,29 +47,16 @@ from transcribe.engine import SegmentEvent, transcribe_audio
 from transcribe.models import (
     canonical_model_name,
     download_model,
-    format_bytes,
     get_model_dir,
     is_model_installed,
     list_models,
     remove_model,
     update_model,
 )
-
-SUBCOMMANDS = {"model", "models", "config", "doctor"}
+from transcribe.utils.format import format_bytes, format_duration
 
 console = Console()
 err_console = Console(stderr=True)
-
-
-def _format_duration(seconds: float) -> str:
-    total = max(0, int(round(seconds)))
-    hours, rem = divmod(total, 3600)
-    minutes, secs = divmod(rem, 60)
-    if hours:
-        return f"{hours}h {minutes:02d}m {secs:02d}s"
-    if minutes:
-        return f"{minutes}m {secs:02d}s"
-    return f"{secs}s"
 
 
 def _build_top_level_help() -> str:
@@ -154,10 +144,8 @@ def _build_config_parser() -> argparse.ArgumentParser:
     sub.add_parser("show", help="Show active configuration and XDG paths")
 
     set_p = sub.add_parser("set", help="Set a configuration value")
-    set_p.add_argument(
-        "key",
-        help="Config key (model, device, compute_type, vad, beam_size, language, keep_wav)",
-    )
+    keys = ", ".join(f.name for f in fields(TranscribeConfig))
+    set_p.add_argument("key", help=f"Config key ({keys})")
     set_p.add_argument("value", help="New value")
 
     sub.add_parser("reset", help="Reset configuration to defaults")
@@ -269,7 +257,9 @@ def _cmd_config(argv: list[str]) -> int:
     return 1
 
 
-def _cmd_doctor() -> int:
+def _cmd_doctor(_argv: list[str]) -> int:
+    ensure_cuda_library_path()  # may restart the process, so call before any output
+
     import av
     import ctranslate2
     import faster_whisper
@@ -343,6 +333,11 @@ def _cmd_transcribe(argv: list[str]) -> int:
 
     model_name = canonical_model_name(args.model or cfg.model)
     device_pref = args.device or cfg.device
+    if device_pref == "cpu":
+        gpu = GpuInfo(available=False)
+    else:
+        ensure_cuda_library_path()  # may restart the process, so call before any output
+        gpu = probe_gpu()
     compute_pref = args.compute_type or cfg.compute_type
     vad_enabled = False if args.no_vad else cfg.vad
     keep_wav = False if args.no_wav else cfg.keep_wav
@@ -353,7 +348,6 @@ def _cmd_transcribe(argv: list[str]) -> int:
         download_model(model_name)
     model_dir = get_model_dir(model_name)
 
-    gpu = probe_gpu()
     device, compute_type = select_device_and_compute(device_pref, compute_pref, gpu)
 
     if args.free_vram and device == "cuda":
@@ -369,13 +363,8 @@ def _cmd_transcribe(argv: list[str]) -> int:
     else:
         console.print(f"[bold]Step 1/2:[/bold] Probing audio from {input_path.name}...")
 
-    try:
-        audio_for_whisper, audio_info, wav_created = extract_wav(input_path, keep_wav=keep_wav)
-    except AudioError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        return 1
-
-    wav_output = audio_for_whisper if wav_created else None
+    audio_path, duration = extract_wav(input_path, keep_wav=keep_wav)
+    wav_output = audio_path if audio_path != input_path else None
 
     # Step 2: Transcription with Rich progress bar
     device_label = f"{device} ({compute_type})"
@@ -386,7 +375,7 @@ def _cmd_transcribe(argv: list[str]) -> int:
         f"on [cyan]{device_label}[/cyan]..."
     )
 
-    total_dur = audio_info.duration_seconds if audio_info.duration_seconds > 0 else None
+    total_dur = duration if duration > 0 else None
 
     with Progress(
         SpinnerColumn(),
@@ -413,15 +402,12 @@ def _cmd_transcribe(argv: list[str]) -> int:
             progress.console.print(f"[yellow]Warning:[/yellow] {msg}")
 
         result = transcribe_audio(
-            input_path=input_path,
-            audio_path=audio_for_whisper,
-            wav_path=wav_output,
+            audio_path=audio_path,
             output_path=output_path,
-            model_name=model_name,
             model_dir=model_dir,
             device=device,
             compute_type=compute_type,
-            audio_duration=audio_info.duration_seconds,
+            audio_duration=duration,
             vad_filter=vad_enabled,
             beam_size=cfg.beam_size,
             language=language,
@@ -439,18 +425,26 @@ def _cmd_transcribe(argv: list[str]) -> int:
 
     console.print("")
     console.print(
-        f"[green bold]Done![/green bold] Transcribed {_format_duration(result.audio_duration)} "
-        f"in {_format_duration(result.elapsed_seconds)}{speed_str}"
+        f"[green bold]Done![/green bold] Transcribed {format_duration(result.audio_duration)} "
+        f"in {format_duration(result.elapsed_seconds)}{speed_str}"
     )
     console.print(
         f"  Language: {result.language} ({result.language_probability:.0%})  |  "
         f"Device: {result.device_used} ({result.compute_type_used})  |  "
         f"VAD: {'on' if vad_enabled else 'off'}"
     )
-    if result.wav_path:
-        console.print(f"  Audio:    {result.wav_path}")
-    console.print(f"  Output:   {result.output_path}")
+    if wav_output:
+        console.print(f"  Audio:    {wav_output}")
+    console.print(f"  Output:   {output_path}")
     return 0
+
+
+SUBCOMMANDS: dict[str, Callable[[list[str]], int]] = {
+    "model": _cmd_model,
+    "models": _cmd_model,
+    "config": _cmd_config,
+    "doctor": _cmd_doctor,
+}
 
 
 def dispatch(argv: list[str]) -> int:
@@ -462,40 +456,26 @@ def dispatch(argv: list[str]) -> int:
         print(f"transcribe {__version__}")
         return 0
 
-    first = argv[0]
-    if first in SUBCOMMANDS and not Path(first).exists():
-        if first in {"model", "models"}:
-            return _cmd_model(argv[1:])
-        if first == "config":
-            return _cmd_config(argv[1:])
-        if first == "doctor":
-            return _cmd_doctor()
-
-    return _cmd_transcribe(argv)
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    # Only bootstrap LD_LIBRARY_PATH when running as the real CLI entrypoint
-    if argv is None:
-        ensure_cuda_library_path(sys.argv)
-        install_signal_handlers()
-
-    exit_code = 0
+    command = SUBCOMMANDS.get(argv[0])
     try:
-        exit_code = dispatch(args)
-    except KeyboardInterrupt:
-        cleanup_temp_files()
-        exit_code = 130
-    except ValueError as exc:
+        # An existing file named like a subcommand is transcribed instead.
+        if command and not Path(argv[0]).exists():
+            return command(argv[1:])
+        return _cmd_transcribe(argv)
+    except (AudioError, ValueError) as exc:
         err_console.print(f"[red]Error:[/red] {exc}")
-        exit_code = 1
+        return 1
+
+
+def main() -> int:
+    install_signal_handlers()
+    try:
+        return dispatch(sys.argv[1:])
+    except KeyboardInterrupt:
+        return 130
     finally:
         cleanup_temp_files()
-        if argv is None:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            # Guard against buggy GPU/C++ teardown hangs during Py_Finalize()
-            arm_shutdown_watchdog(5)
-
-    return exit_code
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Guard against buggy GPU/C++ teardown hangs during Py_Finalize()
+        arm_shutdown_watchdog(5)

@@ -7,10 +7,12 @@ import os
 import signal
 import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-_lock = threading.Lock()
+# Re-entrant: signal handlers run on the main thread and may interrupt a lock holder.
+_lock = threading.RLock()
 _temp_files: set[Path] = set()
 _sigint_count = 0
 
@@ -35,6 +37,19 @@ def cleanup_temp_files() -> None:
     for path in paths:
         with contextlib.suppress(OSError):
             path.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def atomic_path(dest: Path) -> Iterator[Path]:
+    """Yield a tracked temp path next to `dest`, renaming it over `dest` on success."""
+    tmp_path = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+    register_temp_file(tmp_path)
+    try:
+        yield tmp_path
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+        unregister_temp_file(tmp_path)
 
 
 def _write_stderr(msg: str) -> None:

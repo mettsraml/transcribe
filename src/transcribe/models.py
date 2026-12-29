@@ -75,23 +75,19 @@ MODEL_ALIASES: dict[str, str] = {
 @dataclass
 class ModelStatus:
     name: str
-    repo_id: str
     approx_size: str
     description: str
     installed: bool
     is_default: bool
     disk_bytes: int
-    local_path: Path
 
 
 @dataclass
 class UpdateResult:
     name: str
-    repo_id: str
     updated: bool
     previous_revision: str | None
     current_revision: str | None
-    local_path: Path
 
 
 def canonical_model_name(name: str) -> str:
@@ -119,10 +115,13 @@ def get_model_dir(name: str) -> Path:
     return models_dir() / safe_dir
 
 
+def _has_model_files(model_path: Path) -> bool:
+    return (model_path / "model.bin").is_file() and (model_path / "config.json").is_file()
+
+
 def is_model_installed(name: str) -> bool:
     """Check whether required CTranslate2 Whisper model files exist locally."""
-    model_path = get_model_dir(name)
-    return (model_path / "model.bin").is_file() and (model_path / "config.json").is_file()
+    return _has_model_files(get_model_dir(name))
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -150,10 +149,24 @@ def _write_revision(model_dir: Path, revision: str | None) -> None:
     (model_dir / REVISION_MARKER).write_text(f"{revision}\n", encoding="utf-8")
 
 
+def _fetch_snapshot(
+    repo_id: str, target_dir: Path, revision: str | None, force: bool = False
+) -> None:
+    """Download the model files into `target_dir` and record their revision."""
+    from huggingface_hub import snapshot_download
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_download(
+        repo_id=repo_id,
+        local_dir=str(target_dir),
+        allow_patterns=MODEL_ALLOW_PATTERNS,
+        force_download=force,
+    )
+    _write_revision(target_dir, revision)
+
+
 def download_model(name: str, force: bool = False) -> Path:
     """Download a CTranslate2 Whisper model from Hugging Face into XDG models_dir."""
-    from huggingface_hub import HfApi, snapshot_download
-
     canonical = canonical_model_name(name)
     repo_id = resolve_repo_id(canonical)
     target_dir = get_model_dir(canonical)
@@ -161,60 +174,36 @@ def download_model(name: str, force: bool = False) -> Path:
     if not force and is_model_installed(canonical):
         return target_dir
 
-    target_dir.mkdir(parents=True, exist_ok=True)
+    from huggingface_hub import HfApi  # slow import, only needed to download
 
+    # The revision is only bookkeeping, so a failed lookup must not block the download.
     remote_sha: str | None = None
-    try:
+    with contextlib.suppress(Exception):
         remote_sha = HfApi().model_info(repo_id).sha
-    except Exception:
-        remote_sha = None
 
-    snapshot_download(
-        repo_id=repo_id,
-        local_dir=str(target_dir),
-        allow_patterns=MODEL_ALLOW_PATTERNS,
-        force_download=force,
-    )
-    _write_revision(target_dir, remote_sha)
+    _fetch_snapshot(repo_id, target_dir, remote_sha, force=force)
     return target_dir
 
 
 def update_model(name: str) -> UpdateResult:
     """Check Hugging Face for a newer revision of the model and download if changed."""
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi
 
     canonical = canonical_model_name(name)
     repo_id = resolve_repo_id(canonical)
     target_dir = get_model_dir(canonical)
-    installed = is_model_installed(canonical)
-    prev_rev = _read_revision(target_dir) if installed else None
+    prev_rev = _read_revision(target_dir) if is_model_installed(canonical) else None
 
     remote_sha: str | None = HfApi().model_info(repo_id).sha
+    updated = prev_rev is None or prev_rev != remote_sha
+    if updated:
+        _fetch_snapshot(repo_id, target_dir, remote_sha)
 
-    if installed and prev_rev and remote_sha and prev_rev == remote_sha:
-        return UpdateResult(
-            name=canonical,
-            repo_id=repo_id,
-            updated=False,
-            previous_revision=prev_rev,
-            current_revision=remote_sha,
-            local_path=target_dir,
-        )
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id=repo_id,
-        local_dir=str(target_dir),
-        allow_patterns=MODEL_ALLOW_PATTERNS,
-    )
-    _write_revision(target_dir, remote_sha)
     return UpdateResult(
         name=canonical,
-        repo_id=repo_id,
-        updated=True,
+        updated=updated,
         previous_revision=prev_rev,
         current_revision=remote_sha,
-        local_path=target_dir,
     )
 
 
@@ -241,47 +230,29 @@ def list_models(active_default: str = DEFAULT_MODEL) -> list[ModelStatus]:
         results.append(
             ModelStatus(
                 name=spec.name,
-                repo_id=spec.repo_id,
                 approx_size=spec.approx_size,
                 description=spec.description,
                 installed=installed,
                 is_default=(spec.name == default_canonical),
                 disk_bytes=_dir_size_bytes(local_path) if installed else 0,
-                local_path=local_path,
             )
         )
 
     root = models_dir()
     if root.is_dir():
         for child in sorted(root.iterdir()):
-            if not child.is_dir() or child in seen_dirs:
-                continue
-            if not ((child / "model.bin").is_file() and (child / "config.json").is_file()):
+            if child in seen_dirs or not _has_model_files(child):
                 continue
             display_name = child.name.replace("--", "/")
             results.append(
                 ModelStatus(
                     name=display_name,
-                    repo_id=display_name,
                     approx_size="custom",
                     description="Custom Hugging Face model",
                     installed=True,
                     is_default=(display_name == default_canonical),
                     disk_bytes=_dir_size_bytes(child),
-                    local_path=child,
                 )
             )
 
     return results
-
-
-def format_bytes(num_bytes: int) -> str:
-    if num_bytes <= 0:
-        return "-"
-    units = ("B", "KB", "MB", "GB", "TB")
-    size = float(num_bytes)
-    for unit in units:
-        if size < 1024.0 or unit == units[-1]:
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
-        size /= 1024.0
-    return f"{num_bytes} B"

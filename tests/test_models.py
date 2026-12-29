@@ -9,13 +9,13 @@ import pytest
 from transcribe.models import (
     MODEL_REGISTRY,
     canonical_model_name,
-    format_bytes,
     get_model_dir,
     is_model_installed,
     list_models,
     remove_model,
     resolve_repo_id,
 )
+from transcribe.utils.format import format_bytes
 
 
 def _create_fake_model(model_dir: Path) -> None:
@@ -34,9 +34,7 @@ def test_aliases_and_repo_resolution() -> None:
         resolve_repo_id("does-not-exist")
 
 
-def test_local_install_list_and_remove(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
-
+def test_local_install_list_and_remove() -> None:
     assert not is_model_installed("large-v3-turbo")
 
     turbo_dir = get_model_dir("large-v3-turbo")

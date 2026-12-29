@@ -10,6 +10,8 @@ from typing import Any
 
 import tomli_w
 
+from transcribe.cleanup import atomic_path
+
 if sys.version_info >= (3, 11):
     import tomllib
 else:
@@ -83,8 +85,6 @@ def load_config() -> TranscribeConfig:
 
     defaults = asdict(TranscribeConfig())
     filtered = {k: v for k, v in raw.items() if k in defaults}
-    if filtered.get("language") == "":
-        filtered["language"] = None
     cfg = TranscribeConfig(**filtered)
     cfg.validate()
     return cfg
@@ -97,13 +97,8 @@ def save_config(cfg: TranscribeConfig) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
 
     payload = {k: v for k, v in asdict(cfg).items() if v is not None}
-    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    try:
-        with tmp_path.open("wb") as fh:
-            tomli_w.dump(payload, fh)
-        os.replace(tmp_path, path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    with atomic_path(path) as tmp_path, tmp_path.open("wb") as fh:
+        tomli_w.dump(payload, fh)
     return path
 
 
@@ -126,19 +121,20 @@ def _parse_bool(raw: str) -> bool:
 def set_config_value(key: str, raw_value: str) -> TranscribeConfig:
     """Update a single configuration key and persist it."""
     cfg = load_config()
-    valid_keys = set(asdict(cfg).keys())
-    if key not in valid_keys:
+    defaults = asdict(TranscribeConfig())
+    if key not in defaults:
         raise ValueError(
-            f"Unknown config key '{key}'. Valid keys: {', '.join(sorted(valid_keys))}"
+            f"Unknown config key '{key}'. Valid keys: {', '.join(sorted(defaults))}"
         )
 
-    if key in {"vad", "keep_wav"}:
+    # bool is checked first because it is a subclass of int.
+    if isinstance(defaults[key], bool):
         parsed: Any = _parse_bool(raw_value)
-    elif key == "beam_size":
+    elif isinstance(defaults[key], int):
         try:
             parsed = int(raw_value)
         except ValueError as exc:
-            raise ValueError(f"Config 'beam_size' must be an integer, got '{raw_value}'.") from exc
+            raise ValueError(f"Config '{key}' must be an integer, got '{raw_value}'.") from exc
     elif key == "language":
         cleaned = raw_value.strip().lower()
         parsed = None if cleaned in {"", "auto", "none", "null"} else cleaned

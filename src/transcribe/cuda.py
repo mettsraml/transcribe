@@ -18,12 +18,13 @@ LOW_VRAM_THRESHOLD_MB = 4500
 @dataclass
 class GpuInfo:
     available: bool
-    device_count: int = 0
     name: str | None = None
     vram_mb: int | None = None
-    cuda_libs_found: list[str] = field(default_factory=list)
-    cuda_libs_ready: bool = False
     missing_libs: list[str] = field(default_factory=list)
+
+    @property
+    def cuda_libs_ready(self) -> bool:
+        return self.available and not self.missing_libs
 
 
 def find_nvidia_lib_dirs() -> list[Path]:
@@ -46,7 +47,7 @@ def find_nvidia_lib_dirs() -> list[Path]:
     return dirs
 
 
-def ensure_cuda_library_path(argv: list[str] | None = None) -> None:
+def ensure_cuda_library_path() -> None:
     """Re-exec with venv NVIDIA wheel `lib` directories in LD_LIBRARY_PATH.
 
     On Linux, glibc reads LD_LIBRARY_PATH only at process start. When
@@ -58,13 +59,6 @@ def ensure_cuda_library_path(argv: list[str] | None = None) -> None:
         return
     if os.environ.get(REEXEC_ENV_VAR) == "1":
         return
-
-    args = argv if argv is not None else sys.argv
-    for idx, token in enumerate(args[1:], start=1):
-        if token == "--device=cpu":
-            return
-        if token == "--device" and idx + 1 < len(args) and args[idx + 1] == "cpu":
-            return
 
     lib_dirs = find_nvidia_lib_dirs()
     if not lib_dirs:
@@ -113,8 +107,8 @@ def _query_nvidia_smi() -> tuple[str | None, int | None]:
     return name, vram_mb
 
 
-def _check_cuda_shared_libs() -> tuple[bool, list[str]]:
-    """Verify required CUDA runtime shared libraries can be loaded by the dynamic linker."""
+def _missing_cuda_libs() -> list[str]:
+    """Return the CUDA runtime libraries the dynamic linker cannot load."""
     missing: list[str] = []
     # cuBLAS 12 and cuDNN 9 are required by CTranslate2 >= 4.x
     required = [
@@ -122,53 +116,30 @@ def _check_cuda_shared_libs() -> tuple[bool, list[str]]:
         ("libcudnn_ops.so.9", ("libcudnn_ops.so.9", "libcudnn.so.9")),
     ]
     for label, candidates in required:
-        loaded = False
         for soname in candidates:
             try:
                 ctypes.CDLL(soname)
-                loaded = True
                 break
             except OSError:
                 continue
-        if not loaded:
+        else:
             missing.append(label)
-    return len(missing) == 0, missing
+    return missing
 
 
 def probe_gpu() -> GpuInfo:
-    """Detect NVIDIA GPU, CTranslate2 CUDA count, VRAM, and shared library readiness."""
-    lib_dirs = [str(d) for d in find_nvidia_lib_dirs()]
+    """Detect NVIDIA GPU, VRAM, and shared library readiness."""
     name, vram_mb = _query_nvidia_smi()
 
-    device_count = 0
     try:
         import ctranslate2
 
-        device_count = int(ctranslate2.get_cuda_device_count())
+        available = ctranslate2.get_cuda_device_count() > 0
     except Exception:
-        device_count = 0
+        available = False
 
-    if device_count <= 0:
-        return GpuInfo(
-            available=False,
-            device_count=0,
-            name=name,
-            vram_mb=vram_mb,
-            cuda_libs_found=lib_dirs,
-            cuda_libs_ready=False,
-            missing_libs=[],
-        )
-
-    libs_ready, missing_libs = _check_cuda_shared_libs()
-    return GpuInfo(
-        available=True,
-        device_count=device_count,
-        name=name,
-        vram_mb=vram_mb,
-        cuda_libs_found=lib_dirs,
-        cuda_libs_ready=libs_ready,
-        missing_libs=missing_libs,
-    )
+    missing_libs = _missing_cuda_libs() if available else []
+    return GpuInfo(available=available, name=name, vram_mb=vram_mb, missing_libs=missing_libs)
 
 
 def select_device_and_compute(
@@ -177,23 +148,15 @@ def select_device_and_compute(
     gpu_info: GpuInfo,
 ) -> tuple[str, str]:
     """Choose the best (device, compute_type) pair for the current hardware."""
-    if device_pref == "cpu":
+    use_cuda = device_pref == "cuda" or (device_pref == "auto" and gpu_info.cuda_libs_ready)
+
+    if not use_cuda:
         return "cpu", compute_pref if compute_pref != "auto" else "int8"
-
-    use_cuda = False
-    if device_pref == "cuda":
-        use_cuda = True
-    elif device_pref == "auto":
-        use_cuda = gpu_info.available and gpu_info.cuda_libs_ready
-
-    if use_cuda:
-        if compute_pref != "auto":
-            return "cuda", compute_pref
-        if gpu_info.vram_mb is not None and gpu_info.vram_mb <= LOW_VRAM_THRESHOLD_MB:
-            return "cuda", "int8_float16"
-        return "cuda", "float16"
-
-    return "cpu", compute_pref if compute_pref != "auto" else "int8"
+    if compute_pref != "auto":
+        return "cuda", compute_pref
+    if gpu_info.vram_mb is not None and gpu_info.vram_mb <= LOW_VRAM_THRESHOLD_MB:
+        return "cuda", "int8_float16"
+    return "cuda", "float16"
 
 
 def free_ollama_vram() -> list[str]:

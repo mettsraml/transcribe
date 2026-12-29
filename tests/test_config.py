@@ -26,8 +26,7 @@ def test_xdg_paths_respect_env_vars(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert models_dir() == tmp_path / "data" / "transcribe" / "models"
 
 
-def test_load_defaults_when_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+def test_load_defaults_when_missing() -> None:
     cfg = load_config()
     assert cfg == TranscribeConfig()
     assert cfg.model == DEFAULT_MODEL
@@ -36,8 +35,7 @@ def test_load_defaults_when_missing(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert cfg.language is None
 
 
-def test_save_and_load_roundtrip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+def test_save_and_load_roundtrip() -> None:
     cfg = TranscribeConfig(
         model="small",
         device="cpu",
@@ -52,9 +50,7 @@ def test_save_and_load_roundtrip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     assert load_config() == cfg
 
 
-def test_set_config_value_and_reset(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-
+def test_set_config_value_and_reset() -> None:
     cfg = set_config_value("vad", "false")
     assert cfg.vad is False
 
@@ -71,9 +67,7 @@ def test_set_config_value_and_reset(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     assert cfg == TranscribeConfig()
 
 
-def test_invalid_config_values_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
-
+def test_invalid_config_values_raise() -> None:
     with pytest.raises(ValueError, match="Unknown config key"):
         set_config_value("nonexistent", "123")
 

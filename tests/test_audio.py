@@ -12,8 +12,6 @@ import numpy as np
 import pytest
 
 from transcribe.audio import (
-    TARGET_CHANNELS,
-    TARGET_SAMPLE_RATE,
     AudioError,
     extract_wav,
     load_audio_float32,
@@ -60,14 +58,11 @@ def test_extract_wav_from_flac_creates_16khz_mono_pcm(tmp_path: Path) -> None:
     src = tmp_path / "sample.flac"
     _write_synthetic_ogg(src, sample_rate=44100, duration=1.0)
 
-    wav_path, info, created = extract_wav(src, keep_wav=True)
+    wav_path, duration = extract_wav(src, keep_wav=True)
 
-    assert created is True
     assert wav_path == tmp_path / "sample.wav"
     assert wav_path.is_file()
-    assert info.sample_rate == TARGET_SAMPLE_RATE
-    assert info.channels == TARGET_CHANNELS
-    assert abs(info.duration_seconds - 1.0) < 0.05
+    assert abs(duration - 1.0) < 0.05
 
     with wave.open(str(wav_path), "rb") as wf:
         assert wf.getnchannels() == 1
@@ -84,29 +79,38 @@ def test_extract_wav_does_not_overwrite_existing_wav_input(tmp_path: Path) -> No
     _write_synthetic_wav(src, sample_rate=44100, channels=2, duration=0.5)
     original_bytes = src.read_bytes()
 
-    audio_path, info, created = extract_wav(src, keep_wav=True)
+    audio_path, duration = extract_wav(src, keep_wav=True)
 
-    assert created is False
     assert audio_path == src
     assert src.read_bytes() == original_bytes
-    assert abs(info.duration_seconds - 0.5) < 0.05
+    assert abs(duration - 0.5) < 0.05
 
 
 def test_extract_wav_skips_writing_when_keep_wav_false(tmp_path: Path) -> None:
     src = tmp_path / "clip.flac"
     _write_synthetic_ogg(src, sample_rate=44100, duration=0.5)
 
-    audio_path, info, created = extract_wav(src, keep_wav=False)
+    audio_path, duration = extract_wav(src, keep_wav=False)
 
-    assert created is False
     assert audio_path == src
     assert not (tmp_path / "clip.wav").exists()
-    assert abs(info.duration_seconds - 0.5) < 0.05
+    assert abs(duration - 0.5) < 0.05
 
 
 def test_extract_wav_missing_file_raises_audio_error(tmp_path: Path) -> None:
     with pytest.raises(AudioError, match="not found"):
         extract_wav(tmp_path / "does_not_exist.mp3")
+
+
+@pytest.mark.parametrize("decode", [extract_wav, load_audio_float32])
+def test_undecodable_file_raises_audio_error(tmp_path: Path, decode) -> None:
+    src = tmp_path / "notes.mp3"
+    src.write_text("this is not audio\n" * 100, encoding="utf-8")
+
+    with pytest.raises(AudioError, match="Failed to decode"):
+        decode(src)
+    assert list(tmp_path.glob("*.wav")) == []
+    assert not list(tmp_path.glob(".*.tmp*"))
 
 
 def test_load_audio_float32_fast_path_and_resample(tmp_path: Path) -> None:
@@ -120,8 +124,8 @@ def test_load_audio_float32_fast_path_and_resample(tmp_path: Path) -> None:
     assert float(np.max(np.abs(arr_flac))) <= 1.0
 
     # Fast stdlib wave path from extracted 16 kHz mono WAV
-    wav_path, _, created = extract_wav(src, keep_wav=True)
-    assert created is True
+    wav_path, _ = extract_wav(src, keep_wav=True)
+    assert wav_path != src
     arr_wav = load_audio_float32(wav_path)
     assert arr_wav.dtype == np.float32
     assert abs(len(arr_wav) - 8000) < 200
